@@ -1,0 +1,6 @@
+{
+  "name": "Pico Dev-iCE Full-Duplex SoapySDR Driver",
+  "description": "Full-duplex RX/TX SoapySDR driver workbench for the Pico-Dev-iCE DDC/DUC SDR using 16-bit UAC1 I/Q and USB CDC commands.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,2035 @@
+================================================================================
+FILE: ./AudioImpl.hpp
+================================================================================
+// AudioImpl.hpp — miniaudio context + device wrapper.
+//
+// This header must be included ONLY in Streaming.cpp (which also defines
+// MINIAUDIO_IMPLEMENTATION before including miniaudio.h).
+//
+// Settings.cpp stores a void* _audio pointer and casts it to AudioImpl*
+// only in Streaming.cpp where the full type is known.
+
+#pragma once
+#include "miniaudio.h"
+
+struct AudioImpl {
+    ma_context context;
+    ma_device  device;
+    bool       contextOk = false;
+    bool       deviceOk  = false;
+};
+
+
+================================================================================
+FILE: ./CMakeLists.txt
+================================================================================
+########################################################################
+# SoapySDR driver for the Pico-Dev-iCE DDC SDR & WWU 2026 SDR board
+# Requires: SoapySDR >= 0.8, a C++14 compiler
+# Audio:  miniaudio.h (vendored single-header, MIT)
+# Serial: OS APIs directly (termios on POSIX, Win32 on Windows)
+########################################################################
+cmake_minimum_required(VERSION 3.10)
+project(Soapy2026SDR CXX C)
+
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+########################################################################
+# SoapySDR
+########################################################################
+find_package(SoapySDR "0.8.0" NO_MODULE REQUIRED)
+if(NOT SoapySDR_FOUND)
+    message(FATAL_ERROR "SoapySDR development files not found")
+endif()
+
+########################################################################
+# Platform-specific libraries
+########################################################################
+set(PLATFORM_LIBS)
+
+if(WIN32)
+    # miniaudio needs ole32/winmm; serial uses setupapi/advapi32
+    list(APPEND PLATFORM_LIBS ole32 winmm setupapi advapi32)
+elseif(APPLE)
+    find_library(COREAUDIO_LIB   CoreAudio   REQUIRED)
+    find_library(AUDIOTOOLBOX_LIB AudioToolbox REQUIRED)
+    find_library(COREFOUND_LIB   CoreFoundation REQUIRED)
+    find_library(IOKIT_LIB       IOKit        REQUIRED)
+    list(APPEND PLATFORM_LIBS
+        ${COREAUDIO_LIB} ${AUDIOTOOLBOX_LIB}
+        ${COREFOUND_LIB} ${IOKIT_LIB})
+else()  # Linux
+    list(APPEND PLATFORM_LIBS dl m pthread)
+    # libudev for USB VID/PID enumeration (optional but recommended)
+    find_library(UDEV_LIB udev)
+    if(UDEV_LIB)
+        list(APPEND PLATFORM_LIBS ${UDEV_LIB})
+        add_definitions(-DHAVE_LIBUDEV)
+    endif()
+endif()
+
+########################################################################
+# Driver module
+########################################################################
+SOAPY_SDR_MODULE_UTIL(
+    TARGET  2026sdrSupport
+    SOURCES
+        Registration.cpp
+        Settings.cpp
+        Streaming.cpp
+        SerialPort.cpp
+    LIBRARIES
+        ${PLATFORM_LIBS}
+)
+
+target_include_directories(2026sdrSupport PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+# Silence miniaudio's (harmless) unused-parameter warnings
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(2026sdrSupport PRIVATE -Wno-unused-parameter)
+endif()
+
+message(STATUS "Soapy2026SDR: will install to ${CMAKE_INSTALL_PREFIX}")
+
+
+================================================================================
+FILE: ./README.md
+================================================================================
+# SoapySDR Driver for Pico-Dev-iCE DDC SDR & WWU 2026 SDR
+
+A native [SoapySDR](https://github.com/pothosware/SoapySDR) module and hardware driver for the **Pico-Dev-iCE DDC SDR** (RP2040 + iCE40UP5K FPGA Software Defined Radio board) and the **WWU 2026 SDR** board.
+
+This driver exposes the board as a standard SoapySDR receiver device, making it compatible with SDR software such as **SDR++**, **GQRX**, **GNU Radio**, and **CubicSDR**.
+
+---
+
+## Hardware Architecture & How It Works
+
+```
+                       ┌────────────────────────────────────────┐
+                       │          Pico-Dev-iCE Board            │
+                       │                                        │
+[ Antenna ] ──> [ Front End / PGA ] <── [ MS9280 High-Speed ADC ]
+                        │                         │             │
+                    RF Signal                     │ 30.72 MSPS  │
+                        ▼                         ▼             │
+                [ iCE40UP5K FPGA ] ── NCO / Mixer / CIC DDC     │
+                        │                                       │
+                     I2S I/Q (24-bit stereo)                    │
+                        ▼                                       │
+                 [ RP2040 MCU ]                                 │
+                        │                                       │
+                        └────────────┬────────────┘             │
+                                     │ USB                      │
+                       ┌─────────────┴────────────┐             │
+                       │  USB Audio   │  USB CDC  │             │
+                       └──────┬───────┴─────┬─────┘             │
+                              │             │                   │
+══════════════════════════════╪═════════════╪═══════════════════╪══════════════════
+ HOST COMPUTER                │             │
+                              ▼             ▼
+                       [ miniaudio ]   [ SerialPort ]
+                        (Direct ALSA)   (115200 baud)
+                              │             │
+                              └──────┬──────┘
+                                     ▼
+                              [ Soapy2026SDR ]
+                                     │
+                                     ▼
+                              [ SDR++ / GQRX ]
+```
+
+### 1. Control Protocol (USB CDC Serial)
+* **Discovery:** Scans available serial ports for USB Vendor/Product IDs `0x1209:0xB1C0` (Pico-Dev-iCE DDC SDR) as well as `0xCAFE:0x4011` / `0xCAFE:0x4010` (WWU 2026 SDR).
+* **Direct NCO Frequency Tuning (DDC):** When tuning frequency, the driver sends `FREQ,<hz>\r\n`. The RP2040 firmware computes the 32-bit frequency tuning word (FCW) and programs the FPGA NCO over SPI.
+* **Dual Sample Rate (48 kHz / 96 kHz):** Supports dynamic switching between 48,000 Hz and 96,000 Hz via `RATE,<hz>\r\n`.
+* **PGA Gain Control:** Digital step attenuator codes (0x0 = +40 dB, 0x1 = +35 dB, 0x3 = +25 dB, 0xF = -15 dB) via `PGA,<code>\r\n`.
+* **Antenna Switching:** Front-end RF switch via `REF,<0|1>\r\n` (0 = Antenna RX, 1 = VNA Input).
+
+### 2. Audio & I/Q Baseband Capture (USB Audio)
+* **ADC / DDC:** The FPGA streams I2S baseband samples (Left = I, Right = Q) at 24-bit resolution (`S24_3LE`) into the RP2040 at 48 kHz or 96 kHz.
+* **ALSA Direct Bypass:** Binds directly to the ALSA hardware device `hw:CARD=D2026,DEV=0` (or `hw:CARD=SDR,DEV=0`) using `miniaudio` with `noAutoResample = true` to prevent any OS audio resampling.
+* **Buffering & Format Conversion:** Converts 24-bit PCM samples to normalized float32 complex samples (`CF32` or `CS16`) in an internal lock-protected ring buffer.
+
+---
+
+## Dependencies & Prerequisites
+
+### Linux (Ubuntu / Debian / Raspberry Pi OS)
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential \
+    cmake \
+    git \
+    libsoapysdr-dev \
+    soapysdr-tools \
+    libasound2-dev \
+    libudev-dev \
+    python3-soapysdr \
+    python3-numpy
+```
+
+### Serial Port Permissions
+Make sure your user has permissions to access USB serial ports (`/dev/ttyACM*`):
+```bash
+sudo usermod -a -G dialout $USER
+```
+*(Log out and back in if this was just added).*
+
+---
+
+## Building and Installing
+
+1. **Build and install using the build script:**
+   ```bash
+   cd Software/Soapy-Dev-iCE
+   bash build.sh
+   ```
+
+2. **Or build manually with CMake:**
+   ```bash
+   cd Software/Soapy-Dev-iCE
+   mkdir -p build && cd build
+   cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
+   make -j$(nproc)
+   sudo make install
+   sudo ldconfig
+   ```
+
+3. **Verify the installation:**
+   Ensure the board is plugged into USB, then run:
+   ```bash
+   SoapySDRUtil --find="driver=2026sdr"
+   ```
+   Or probe full details:
+   ```bash
+   SoapySDRUtil --probe="driver=2026sdr"
+   ```
+
+4. **Run the functional test (optional):**
+   ```bash
+   python3 test_driver.py --freq 7100000 --rate 48000
+   ```
+
+---
+
+## Using with SDR++
+
+1. **Launch SDR++:**
+   ```bash
+   sdrpp
+   ```
+2. **Select Source:**
+   * In the top-left **Source** panel, select **SoapySDR**.
+3. **Select Device:**
+   * In the device drop-down, select **WWU Dev-iCE DDC SDR** (or **DDC SDR 2026**).
+   * If it doesn't appear, click the **Refresh** button next to the device list.
+4. **Configure Parameters:**
+   * **Sample Rate:** Select `48000` (48 kHz) or `96000` (96 kHz).
+   * **Antenna:** Select `RX` (for HF Antenna input) or `VNA` (for VNA input).
+   * **Gain:** Adjust between `-15 dB` and `+40 dB` (maps to FPGA PGA attenuation states).
+5. **Start Receiving:**
+   * Click the **Play (▶)** button in the top-left.
+   * Tune to your desired HF frequency (e.g. `7.100 MHz` for 40m amateur band, `14.200 MHz` for 20m amateur band).
+   * Choose demodulation (AM, LSB, USB, CW, etc.) in the Radio panel.
+
+---
+
+## Troubleshooting
+
+* **Device not detected by `SoapySDRUtil --find`:**
+  * Check USB connection: `lsusb` should show `1209:b1c0` (or `cafe:4011`/`cafe:4010`).
+  * Check serial port exists: `ls -la /dev/ttyACM*`.
+  * Ensure the module was installed to the SoapySDR search path (inspect paths with `SoapySDRUtil --info`).
+* **Permission denied on `/dev/ttyACM*`:**
+  * Run `sudo usermod -a -G dialout $USER` and log back in.
+* **Audio device not found / no sound in SDR++:**
+  * Check `cat /proc/asound/cards` to verify the USB audio device is enumerated.
+
+
+================================================================================
+FILE: ./Registration.cpp
+================================================================================
+// Registration.cpp — SoapySDR discovery + factory for Pico-Dev-iCE DDC SDR and WWU 2026 SDR boards.
+//
+// Discovery strategy:
+//   1. Scan serial ports for:
+//      - 0x1209:0xB1C0 (Pico-Dev-iCE DDC SDR)
+//      - 0xCAFE:0x4011 / 0xCAFE:0x4010 (RP2040 Pico CDC)
+//      Falls back to scanning common ACM/usbmodem/COM paths if enumeration fails.
+//   2. Queries firmware version via VER and SDR architecture via MODE.
+//   3. Supports both 2026sdr and devicesdr driver keys for maximum compatibility.
+
+#include "Soapy2026SDR.hpp"
+#include "SerialPort.hpp"
+#include <SoapySDR/Registry.hpp>
+#include <SoapySDR/Logger.hpp>
+#include <vector>
+#include <string>
+#include <cstdlib>
+
+// Known USB VID:PIDs
+static const uint16_t DEVICE_VID   = 0x1209;
+static const uint16_t DEVICE_PID   = 0xB1C0; // Pico-Dev-iCE DDC SDR
+static const uint16_t PICO_VID     = 0xCAFE;
+static const uint16_t PICO_PID1    = 0x4011; // 2026 board standard firmware
+static const uint16_t PICO_PID2    = 0x4010; // 2026 board alternate PID
+
+// ─── Device discovery ────────────────────────────────────────────────────────
+
+static std::vector<SoapySDR::Kwargs> find2026SDR(const SoapySDR::Kwargs &args)
+{
+    std::vector<SoapySDR::Kwargs> results;
+
+    // 1. Try VID:PID enumeration
+    std::vector<std::string> ports;
+    {
+        auto p0 = SerialPort::findPorts(DEVICE_VID, DEVICE_PID);
+        auto p1 = SerialPort::findPorts(PICO_VID, PICO_PID1);
+        auto p2 = SerialPort::findPorts(PICO_VID, PICO_PID2);
+        ports.insert(ports.end(), p0.begin(), p0.end());
+        ports.insert(ports.end(), p1.begin(), p1.end());
+        ports.insert(ports.end(), p2.begin(), p2.end());
+    }
+
+    // 2. If VID/PID enumeration returned nothing, try common device paths
+    if (ports.empty()) {
+#ifdef _WIN32
+        for (int i = 1; i <= 20; i++) {
+            ports.push_back("COM" + std::to_string(i));
+        }
+#elif defined(__APPLE__)
+        for (int i = 0; i < 8; i++) {
+            ports.push_back("/dev/cu.usbmodem" + std::to_string(i));
+        }
+#else
+        for (int i = 0; i < 8; i++) {
+            ports.push_back("/dev/ttyACM" + std::to_string(i));
+        }
+#endif
+    }
+
+    // 3. If caller specified a serial_port override, use only that.
+    if (args.count("serial_port")) {
+        ports.clear();
+        ports.push_back(args.at("serial_port"));
+    }
+
+    // 4. For each candidate port, probe and query the firmware.
+    for (const auto &path : ports) {
+        SerialPort sp;
+        if (!sp.open(path, 115200)) continue;
+
+        // Send Ctrl-C / Ctrl-D to abort any partial command, then ask for VER.
+        char reset[] = {0x03, 0x04, 0};
+        sp.flushInput();
+        sp.writeLine(std::string(reset));
+        sp.flushInput();
+
+        sp.writeLine("VER");
+        std::string reply;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            std::string line = sp.readLine(400);
+            if (line.rfind("VER,", 0) == 0) {
+                reply = line;
+            }
+            if (line == "OK" && !reply.empty()) break;
+        }
+
+        if (reply.empty()) {
+            sp.close();
+            continue; // not our board
+        }
+
+        // Query MODE
+        sp.flushInput();
+        sp.writeLine("MODE");
+        std::string modeReply;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            std::string line = sp.readLine(400);
+            if (line.rfind("MODE,", 0) == 0) {
+                modeReply = line;
+            }
+            if (line == "OK" && !modeReply.empty()) break;
+        }
+        sp.close();
+
+        // Extract version string and mode
+        std::string ver = reply.substr(4);
+        std::string mode = modeReply.empty() ? "DIRECT" : modeReply.substr(5);
+
+        bool isDDC = (mode == "DDC" || ver.find("DDC") != std::string::npos);
+
+        SoapySDR::Kwargs info;
+        info["driver"]      = "2026sdr";
+        info["serial_port"] = path;
+        info["version"]     = ver;
+        info["mode"]        = mode;
+
+        if (isDDC) {
+            info["device"] = "DDC SDR 2026";
+            info["label"]  = "WWU Dev-iCE DDC SDR (" + path + ")";
+            SoapySDR_logf(SOAPY_SDR_INFO, "Found WWU Dev-iCE DDC SDR on %s (fw: %s, mode: %s)",
+                          path.c_str(), ver.c_str(), mode.c_str());
+        } else {
+            info["device"] = "WWU 2026 SDR";
+            info["label"]  = "WWU 2026 SDR (" + path + ")";
+            SoapySDR_logf(SOAPY_SDR_INFO, "Found WWU 2026 SDR on %s (fw: %s, mode: %s)",
+                          path.c_str(), ver.c_str(), mode.c_str());
+        }
+
+        // Apply user filters
+        if (args.count("label") &&
+            info["label"].find(args.at("label")) == std::string::npos)
+            continue;
+        if (args.count("device") &&
+            info["device"].find(args.at("device")) == std::string::npos)
+            continue;
+
+        results.push_back(info);
+    }
+
+    return results;
+}
+
+// ─── Device factory ──────────────────────────────────────────────────────────
+
+static SoapySDR::Device *make2026SDR(const SoapySDR::Kwargs &args)
+{
+    return new Soapy2026SDR(args);
+}
+
+// ─── Registration ────────────────────────────────────────────────────────────
+
+static SoapySDR::Registry register2026SDR(
+    "2026sdr", &find2026SDR, &make2026SDR, SOAPY_SDR_ABI_VERSION);
+
+static SoapySDR::Registry registerDeviCESDR(
+    "devicesdr", &find2026SDR, &make2026SDR, SOAPY_SDR_ABI_VERSION);
+
+
+================================================================================
+FILE: ./SerialPort.cpp
+================================================================================
+// SerialPort.cpp — Cross-platform implementation
+// POSIX (Linux/macOS): termios + select
+// Windows: Win32 COMMAPI
+//
+// Port-enumeration strategy:
+//   Linux  — scan /sys/class/tty/*/device/../idVendor|idProduct via sysfs
+//   macOS  — IOKit service tree (IOSerialBSDClient + USBDevice)
+//   Windows— SetupAPI + DEVPKEY_Device_HardwareIds VID/PID match
+
+#include "SerialPort.hpp"
+#include <stdexcept>
+#include <cstring>
+#include <algorithm>
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// POSIX (Linux + macOS)
+// ═══════════════════════════════════════════════════════════════════════════════
+#ifndef _WIN32
+
+#include <fcntl.h>
+#include <unistd.h>
+#include <termios.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <dirent.h>
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <fstream>
+
+SerialPort::SerialPort() : _fd(-1) {}
+
+SerialPort::~SerialPort() { close(); }
+
+bool SerialPort::open(const std::string &path, int baud)
+{
+    _fd = ::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (_fd < 0) return false;
+
+    // Switch to blocking mode (we use select() for timeout)
+    int flags = fcntl(_fd, F_GETFL, 0);
+    fcntl(_fd, F_SETFL, flags & ~O_NONBLOCK);
+
+    struct termios tty;
+    ::memset(&tty, 0, sizeof tty);
+    if (tcgetattr(_fd, &tty) != 0) { ::close(_fd); _fd = -1; return false; }
+
+    speed_t speed = B115200;
+    switch (baud) {
+        case 9600:   speed = B9600;   break;
+        case 57600:  speed = B57600;  break;
+        case 115200: speed = B115200; break;
+        default:     speed = B115200; break;
+    }
+    cfsetispeed(&tty, speed);
+    cfsetospeed(&tty, speed);
+
+    tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8;
+    tty.c_cflag &= ~(PARENB | CSTOPB | CRTSCTS);
+    tty.c_cflag |= (CREAD | CLOCAL);
+    tty.c_lflag  = 0;
+    tty.c_oflag  = 0;
+    tty.c_iflag &= ~(IXON | IXOFF | IXANY | ICRNL | INLCR);
+    tty.c_cc[VMIN]  = 0;
+    tty.c_cc[VTIME] = 0;
+
+    if (tcsetattr(_fd, TCSANOW, &tty) != 0) { ::close(_fd); _fd = -1; return false; }
+    tcflush(_fd, TCIFLUSH);
+    return true;
+}
+
+void SerialPort::close()
+{
+    if (_fd >= 0) { ::close(_fd); _fd = -1; }
+}
+
+bool SerialPort::isOpen() const { return _fd >= 0; }
+
+void SerialPort::writeLine(const std::string &line)
+{
+    std::string buf = line + "\r\n";
+    ssize_t ret = ::write(_fd, buf.c_str(), buf.size());
+    (void)ret;
+}
+
+std::string SerialPort::readLine(int timeoutMs)
+{
+    std::string result;
+    auto deadline = [&]() -> struct timeval {
+        struct timeval tv;
+        tv.tv_sec  = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        return tv;
+    };
+
+    while (true) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(_fd, &fds);
+        struct timeval tv = deadline();
+        int ret = select(_fd + 1, &fds, nullptr, nullptr, &tv);
+        if (ret <= 0) break;          // timeout or error
+
+        char c;
+        if (::read(_fd, &c, 1) != 1) break;
+        if (c == '\n') break;
+        if (c != '\r') result += c;
+    }
+    return result;
+}
+
+void SerialPort::flushInput()
+{
+    if (_fd >= 0) tcflush(_fd, TCIFLUSH);
+}
+
+// ─── Linux port enumeration via sysfs ────────────────────────────────────────
+#ifdef __linux__
+
+static std::string sysfsRead(const std::string &path)
+{
+    std::ifstream f(path);
+    if (!f) return "";
+    std::string s;
+    std::getline(f, s);
+    // strip whitespace
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+        s.pop_back();
+    return s;
+}
+
+std::vector<std::string> SerialPort::findPorts(uint16_t vid, uint16_t pid)
+{
+    std::vector<std::string> result;
+    const std::string ttyDir = "/sys/class/tty";
+    DIR *dir = opendir(ttyDir.c_str());
+    if (!dir) return result;
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name = ent->d_name;
+        if (name.rfind("ttyACM", 0) != 0 && name.rfind("ttyUSB", 0) != 0)
+            continue;
+
+        // Walk up from /sys/class/tty/<name>/device to find the USB device
+        std::string devLink = ttyDir + "/" + name + "/device";
+        // Traverse up to find idVendor/idProduct
+        char realPath[4096] = {};
+        if (!realpath(devLink.c_str(), realPath)) continue;
+        std::string base = realPath;
+
+        // Walk up parent directories looking for idVendor
+        bool found = false;
+        for (int depth = 0; depth < 6 && !found; depth++) {
+            std::string vPath = base + "/idVendor";
+            std::string pPath = base + "/idProduct";
+            std::string vStr = sysfsRead(vPath);
+            std::string pStr = sysfsRead(pPath);
+            if (!vStr.empty() && !pStr.empty()) {
+                uint16_t v = (uint16_t)strtol(vStr.c_str(), nullptr, 16);
+                uint16_t p = (uint16_t)strtol(pStr.c_str(), nullptr, 16);
+                if (v == vid && p == pid) {
+                    result.push_back("/dev/" + name);
+                    found = true;
+                }
+            }
+            // Go up one directory
+            size_t slash = base.rfind('/');
+            if (slash == std::string::npos) break;
+            base = base.substr(0, slash);
+        }
+    }
+    closedir(dir);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+// ─── macOS port enumeration via IOKit ────────────────────────────────────────
+#elif defined(__APPLE__)
+#include <IOKit/IOKitLib.h>
+#include <IOKit/serial/IOSerialKeys.h>
+#include <IOKit/usb/IOUSBLib.h>
+#include <CoreFoundation/CoreFoundation.h>
+
+std::vector<std::string> SerialPort::findPorts(uint16_t vid, uint16_t pid)
+{
+    std::vector<std::string> result;
+
+    CFMutableDictionaryRef matchDict =
+        IOServiceMatching(kIOSerialBSDServiceValue);
+    if (!matchDict) return result;
+    CFDictionarySetValue(matchDict,
+        CFSTR(kIOSerialBSDTypeKey), CFSTR(kIOSerialBSDModemType));
+
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMasterPortDefault, matchDict, &iter)
+            != KERN_SUCCESS)
+        return result;
+
+    io_object_t service;
+    while ((service = IOIteratorNext(iter))) {
+        // Get the device path
+        CFStringRef pathCF = (CFStringRef)IORegistryEntryCreateCFProperty(
+            service, CFSTR(kIODialinDeviceKey), kCFAllocatorDefault, 0);
+        if (!pathCF) { IOObjectRelease(service); continue; }
+        char path[256] = {};
+        CFStringGetCString(pathCF, path, sizeof path, kCFStringEncodingUTF8);
+        CFRelease(pathCF);
+
+        // Walk up IORegistry to find USB device with matching VID/PID
+        io_registry_entry_t parent = service;
+        IOObjectRetain(parent);
+        bool found = false;
+        for (int depth = 0; depth < 8 && !found; depth++) {
+            io_registry_entry_t next = 0;
+            if (IORegistryEntryGetParentEntry(parent, kIOServicePlane, &next)
+                    != KERN_SUCCESS) break;
+            IOObjectRelease(parent);
+            parent = next;
+
+            CFNumberRef vRef = (CFNumberRef)IORegistryEntryCreateCFProperty(
+                parent, CFSTR(kUSBVendorID), kCFAllocatorDefault, 0);
+            CFNumberRef pRef = (CFNumberRef)IORegistryEntryCreateCFProperty(
+                parent, CFSTR(kUSBProductID), kCFAllocatorDefault, 0);
+            if (vRef && pRef) {
+                int v = 0, p = 0;
+                CFNumberGetValue(vRef, kCFNumberIntType, &v);
+                CFNumberGetValue(pRef, kCFNumberIntType, &p);
+                if ((uint16_t)v == vid && (uint16_t)p == pid) {
+                    result.push_back(path);
+                    found = true;
+                }
+            }
+            if (vRef) CFRelease(vRef);
+            if (pRef) CFRelease(pRef);
+        }
+        IOObjectRelease(parent);
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(iter);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+#else
+// Fallback: no enumeration
+std::vector<std::string> SerialPort::findPorts(uint16_t, uint16_t)
+{ return {}; }
+#endif // platform
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Windows
+// ═══════════════════════════════════════════════════════════════════════════════
+#else // _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <setupapi.h>
+#include <devguid.h>
+#include <regstr.h>
+#include <string>
+#include <sstream>
+
+SerialPort::SerialPort() : _handle(INVALID_HANDLE_VALUE) {}
+
+SerialPort::~SerialPort() { close(); }
+
+bool SerialPort::open(const std::string &path, int /*baud*/)
+{
+    std::string devPath = "\\\\.\\" + path;
+    HANDLE h = CreateFileA(devPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+        0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    DCB dcb = {};
+    dcb.DCBlength = sizeof(dcb);
+    if (!GetCommState(h, &dcb)) { CloseHandle(h); return false; }
+    dcb.BaudRate = CBR_115200;
+    dcb.ByteSize = 8;
+    dcb.StopBits = ONESTOPBIT;
+    dcb.Parity   = NOPARITY;
+    dcb.fBinary  = TRUE;
+    dcb.fParity  = FALSE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fDtrControl  = DTR_CONTROL_DISABLE;
+    dcb.fRtsControl  = RTS_CONTROL_DISABLE;
+    if (!SetCommState(h, &dcb)) { CloseHandle(h); return false; }
+
+    COMMTIMEOUTS ct = {};
+    ct.ReadIntervalTimeout         = 1;
+    ct.ReadTotalTimeoutMultiplier  = 1;
+    ct.ReadTotalTimeoutConstant    = 500; // ms default
+    SetCommTimeouts(h, &ct);
+
+    _handle = h;
+    return true;
+}
+
+void SerialPort::close()
+{
+    if (_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle((HANDLE)_handle);
+        _handle = INVALID_HANDLE_VALUE;
+    }
+}
+
+bool SerialPort::isOpen() const
+{
+    return _handle != INVALID_HANDLE_VALUE;
+}
+
+void SerialPort::writeLine(const std::string &line)
+{
+    std::string buf = line + "\r\n";
+    DWORD written = 0;
+    WriteFile((HANDLE)_handle, buf.c_str(), (DWORD)buf.size(), &written, nullptr);
+}
+
+std::string SerialPort::readLine(int timeoutMs)
+{
+    COMMTIMEOUTS ct = {};
+    ct.ReadIntervalTimeout        = 1;
+    ct.ReadTotalTimeoutMultiplier = 1;
+    ct.ReadTotalTimeoutConstant   = (DWORD)timeoutMs;
+    SetCommTimeouts((HANDLE)_handle, &ct);
+
+    std::string result;
+    DWORD read = 0;
+    char c = 0;
+    while (true) {
+        if (!ReadFile((HANDLE)_handle, &c, 1, &read, nullptr) || read == 0) break;
+        if (c == '\n') break;
+        if (c != '\r') result += c;
+    }
+    return result;
+}
+
+void SerialPort::flushInput()
+{
+    PurgeComm((HANDLE)_handle, PURGE_RXCLEAR);
+}
+
+std::vector<std::string> SerialPort::findPorts(uint16_t vid, uint16_t pid)
+{
+    std::vector<std::string> result;
+    char hwIdFilter[64];
+    snprintf(hwIdFilter, sizeof hwIdFilter, "VID_%04X&PID_%04X", vid, pid);
+
+    HDEVINFO devInfo = SetupDiGetClassDevsA(
+        &GUID_DEVCLASS_PORTS, nullptr, nullptr,
+        DIGCF_PRESENT);
+    if (devInfo == INVALID_HANDLE_VALUE) return result;
+
+    SP_DEVINFO_DATA devData = {};
+    devData.cbSize = sizeof(devData);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo, i, &devData); i++) {
+        char hwId[512] = {};
+        if (!SetupDiGetDeviceRegistryPropertyA(devInfo, &devData,
+                SPDRP_HARDWAREID, nullptr,
+                (PBYTE)hwId, sizeof hwId, nullptr))
+            continue;
+        std::string hw(hwId);
+        for (auto &c : hw) c = toupper(c);
+        char upper[64]; for (size_t k=0;k<strlen(hwIdFilter);k++) upper[k]=toupper(hwIdFilter[k]); upper[strlen(hwIdFilter)]=0;
+        if (hw.find(upper) == std::string::npos) continue;
+
+        HKEY hKey = SetupDiOpenDevRegKey(devInfo, &devData,
+            DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (hKey == INVALID_HANDLE_VALUE) continue;
+        char portName[32] = {};
+        DWORD sz = sizeof portName;
+        RegQueryValueExA(hKey, "PortName", nullptr, nullptr,
+            (LPBYTE)portName, &sz);
+        RegCloseKey(hKey);
+        if (portName[0]) result.push_back(portName);
+    }
+    SetupDiDestroyDeviceInfoList(devInfo);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+#endif // _WIN32
+
+
+================================================================================
+FILE: ./SerialPort.hpp
+================================================================================
+// SerialPort.hpp — Thin cross-platform serial wrapper for CDC control of the
+// Pico-Dev-iCE / WWU 2026 SDR board (RP2040 Pico at 115200 8N1).
+//
+// Supports: Linux (/dev/ttyACM*), macOS (/dev/cu.usbmodem*), Windows (COM*)
+//
+// MIT-licensed.
+
+#pragma once
+#include <string>
+#include <vector>
+#include <cstdint>
+
+class SerialPort {
+public:
+    SerialPort();
+    ~SerialPort();
+
+    // Open the port at 115200 8N1 with a 500 ms read timeout.
+    bool open(const std::string &path, int baud = 115200);
+    void close();
+    bool isOpen() const;
+
+    // Write a text line followed by '\n' (or '\r\n').
+    void writeLine(const std::string &line);
+
+    // Read one line, stripping CR/LF.
+    // Returns "" on timeout or error.
+    std::string readLine(int timeoutMs = 500);
+
+    // Discard any pending bytes in the receive buffer.
+    void flushInput();
+
+    // Scan the system for serial ports whose USB VID:PID matches.
+    // Returns a list of device paths (e.g. "/dev/ttyACM0").
+    static std::vector<std::string> findPorts(uint16_t vid, uint16_t pid);
+
+private:
+#ifdef _WIN32
+    void *_handle; // HANDLE — kept as void* to avoid pulling in windows.h
+#else
+    int   _fd;
+#endif
+};
+
+
+================================================================================
+FILE: ./Settings.cpp
+================================================================================
+// Settings.cpp — Constructor, DDC & Si5351a frequency control, sample rate, PGA gain, and settings.
+//
+// Supports both:
+//   - Pico-Dev-iCE FPGA DDC SDR (FREQ,<hz>, PGA,<code>, REF,<0|1>, 0-30 MHz)
+//   - WWU 2026 Tayloe SDR (Si5351 multi-synth math, 0.5-30 MHz)
+
+#include "Soapy2026SDR.hpp"
+#include <SoapySDR/Logger.hpp>
+#include <stdexcept>
+#include <cmath>
+#include <cstdlib>
+#include <algorithm>
+#include <sstream>
+
+// ─── Constructor ─────────────────────────────────────────────────────────────
+
+Soapy2026SDR::Soapy2026SDR(const SoapySDR::Kwargs &args)
+    : _isDDC(false)
+    , _johnsonMode(false)
+    , _johnsonAvailable(false)
+    , _crystalFreq(30720000.0)
+    , _centerFreq(7100000.0)
+    , _sdrMode("DDC")
+    , _pgaCode(0)
+    , _refMux(0)
+    , _audio(nullptr)
+    , _sampleRate(48000.0)
+    , _audioDeviceName("DDC SDR 2026")
+    , _ringHead(0), _ringTail(0), _ringCount(0), _ringOverflow(false)
+{
+    // Audio device name can be overridden via args
+    if (args.count("audio_label"))
+        _audioDeviceName = args.at("audio_label");
+
+    // ── Open serial port ──────────────────────────────────────────────────
+    _serialPath = args.count("serial_port") ? args.at("serial_port") : "";
+    if (_serialPath.empty())
+        throw std::runtime_error("Soapy2026SDR: no serial_port specified");
+
+    if (!_serial.open(_serialPath, 115200))
+        throw std::runtime_error("Soapy2026SDR: cannot open " + _serialPath);
+
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: opened serial %s", _serialPath.c_str());
+
+    // ── Board reset + ready handshake ─────────────────────────────────────
+    char ctrlcd[] = {0x03, 0x04, 0};
+    _serial.writeLine(std::string(ctrlcd));
+    _serial.flushInput();
+
+    // Wait for "SDR ready"
+    for (int i = 0; i < 30; i++) {
+        std::string line = _serialReadLine(200);
+        if (line.find("SDR ready") != std::string::npos) break;
+    }
+
+    // ── Query firmware parameters ─────────────────────────────────────────
+    _firmwareVersion = _getParam("VER");
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: firmware %s", _firmwareVersion.c_str());
+
+    std::string xtalStr = _getParam("XTAL");
+    double xtal = std::atof(xtalStr.c_str());
+    if (xtal > 0.0) _crystalFreq = xtal;
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: master clock %.3f Hz", _crystalFreq);
+
+    std::string modeStr = _getParam("MODE");
+    _sdrMode = modeStr.empty() ? "DIRECT" : modeStr;
+
+    if (_sdrMode == "DDC" || _firmwareVersion.find("DDC") != std::string::npos) {
+        _isDDC = true;
+        if (!args.count("audio_label")) {
+            _audioDeviceName = "DDC SDR 2026";
+        }
+        SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: detected Pico-Dev-iCE DDC architecture");
+    } else {
+        _isDDC = false;
+        _johnsonMode      = (_sdrMode == "JOHNSON");
+        _johnsonAvailable = (_sdrMode == "JOHNSON");
+        if (!args.count("audio_label")) {
+            _audioDeviceName = "WWU SDR";
+        }
+        SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: detected Tayloe architecture, mode %s",
+                      _johnsonMode ? "JOHNSON" : "DIRECT");
+    }
+
+    // ── Set initial sample rate ───────────────────────────────────────────
+    _setParam("RATE", std::to_string((int)_sampleRate));
+
+    // ── Set initial gain & antenna if DDC ──────────────────────────────────
+    if (_isDDC) {
+        _pgaCode = 0; // 0 = straight path (+40 dB nominal gain)
+        _setParam("PGA", "0");
+        _refMux = 0;  // 0 = SDR RF Antenna RX
+        _setParam("REF", "0");
+    }
+
+    // ── Pre-allocate ring buffer ──────────────────────────────────────────
+    _ring.assign(RING_FRAMES * 2, 0.0f); // *2 for I+Q per frame
+
+    // ── Initialize miniaudio (sets up _audio) ────────────────────────────
+    _setupAudio(); // defined in Streaming.cpp
+}
+
+Soapy2026SDR::~Soapy2026SDR()
+{
+    _teardownAudio(); // defined in Streaming.cpp
+    _serial.close();
+}
+
+// ─── Identification ───────────────────────────────────────────────────────────
+
+std::string Soapy2026SDR::getDriverKey() const { return "2026SDR"; }
+
+std::string Soapy2026SDR::getHardwareKey() const
+{
+    if (_isDDC) return "Pico-Dev-iCE-DDC";
+    return _johnsonAvailable ? "WWU-2026-v0.2" : "WWU-2026-v0.1";
+}
+
+SoapySDR::Kwargs Soapy2026SDR::getHardwareInfo() const
+{
+    SoapySDR::Kwargs info;
+    info["firmware"]    = _firmwareVersion;
+    info["crystal_hz"]  = std::to_string(_crystalFreq);
+    info["mixer_mode"]  = _sdrMode;
+    info["is_ddc"]      = _isDDC ? "yes" : "no";
+    info["serial_port"] = _serialPath;
+    info["audio_label"] = _audioDeviceName;
+    return info;
+}
+
+// ─── Channels ────────────────────────────────────────────────────────────────
+
+size_t Soapy2026SDR::getNumChannels(int direction) const
+{
+    return (direction == SOAPY_SDR_RX) ? 1 : 0;
+}
+
+// ─── Antenna ─────────────────────────────────────────────────────────────────
+
+std::vector<std::string> Soapy2026SDR::listAntennas(int, size_t) const
+{
+    if (_isDDC) {
+        return {"RX", "VNA"};
+    }
+    return {"RX"};
+}
+
+void Soapy2026SDR::setAntenna(int, size_t, const std::string &name)
+{
+    if (!_isDDC) return;
+    if (name == "VNA" || name == "vna" || name == "1") {
+        _refMux = 1;
+        _setParam("REF", "1");
+        SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: REF mux set to VNA (1)");
+    } else {
+        _refMux = 0;
+        _setParam("REF", "0");
+        SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: REF mux set to SDR RF RX (0)");
+    }
+}
+
+std::string Soapy2026SDR::getAntenna(int, size_t) const
+{
+    if (_isDDC && _refMux == 1) return "VNA";
+    return "RX";
+}
+
+// ─── Gain (PGA Digital Step Attenuator for DDC) ──────────────────────────────
+
+std::vector<std::string> Soapy2026SDR::listGains(int, size_t) const
+{
+    if (_isDDC) {
+        return {"PGA"};
+    }
+    return {};
+}
+
+SoapySDR::Range Soapy2026SDR::getGainRange(int, size_t, const std::string &) const
+{
+    if (_isDDC) {
+        return SoapySDR::Range(-15.0, 40.0, 5.0);
+    }
+    return SoapySDR::Range(0.0, 0.0);
+}
+
+SoapySDR::Range Soapy2026SDR::getGainRange(int dir, size_t ch) const
+{
+    return getGainRange(dir, ch, "PGA");
+}
+
+void Soapy2026SDR::setGain(int dir, size_t ch, const std::string &name, double value)
+{
+    if (!_isDDC || dir != SOAPY_SDR_RX || ch != 0) return;
+
+    // Map nominal dB gain to PGA codes:
+    // +40 dB -> 0x0 (straight path, 0 dB attenuation)
+    // +35 dB -> 0x1 (5 dB attenuation)
+    // +25 dB -> 0x3 (15 dB attenuation)
+    // -15 dB -> 0xF (55 dB attenuation)
+    uint8_t code = 0x0;
+    if (value >= 37.5) {
+        code = 0x0; // +40 dB
+    } else if (value >= 30.0) {
+        code = 0x1; // +35 dB
+    } else if (value >= 5.0) {
+        code = 0x3; // +25 dB
+    } else {
+        code = 0xF; // -15 dB
+    }
+
+    _pgaCode = code;
+    _setParam("PGA", std::to_string((int)code));
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: PGA gain set to %.1f dB (mask 0x%X)",
+                  getGain(dir, ch, name), code);
+}
+
+void Soapy2026SDR::setGain(int dir, size_t ch, double value)
+{
+    setGain(dir, ch, "PGA", value);
+}
+
+double Soapy2026SDR::getGain(int, size_t, const std::string &) const
+{
+    if (!_isDDC) return 0.0;
+    switch (_pgaCode & 0xF) {
+        case 0x0: return 40.0;
+        case 0x1: return 35.0;
+        case 0x3: return 25.0;
+        case 0xF: return -15.0;
+        default:  return 40.0 - (double)_pgaCode * 3.5;
+    }
+}
+
+double Soapy2026SDR::getGain(int dir, size_t ch) const
+{
+    return getGain(dir, ch, "PGA");
+}
+
+// ─── Sample Rate ─────────────────────────────────────────────────────────────
+
+std::vector<double> Soapy2026SDR::listSampleRates(int, size_t) const
+{
+    return {48000.0, 96000.0};
+}
+
+SoapySDR::RangeList Soapy2026SDR::getSampleRateRange(int, size_t) const
+{
+    return {
+        SoapySDR::Range(48000.0, 48000.0),
+        SoapySDR::Range(96000.0, 96000.0)
+    };
+}
+
+double Soapy2026SDR::getSampleRate(int, size_t) const { return _sampleRate; }
+
+void Soapy2026SDR::setSampleRate(int, size_t, double rate)
+{
+    if (rate != 48000.0 && rate != 96000.0)
+        throw std::runtime_error("2026SDR: unsupported sample rate (use 48000 or 96000)");
+    if (rate == _sampleRate) return;
+    _sampleRate = rate;
+    _setParam("RATE", std::to_string((int)rate));
+    // Restart audio device at new rate
+    _teardownAudio();
+    _setupAudio();
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: sample rate set to %.0f Hz", rate);
+}
+
+// ─── Frequency ───────────────────────────────────────────────────────────────
+
+std::vector<std::string> Soapy2026SDR::listFrequencies(int, size_t) const
+{ return {"RF"}; }
+
+SoapySDR::RangeList Soapy2026SDR::getFrequencyRange(int, size_t,
+                                                      const std::string &) const
+{
+    if (_isDDC) {
+        return {SoapySDR::Range(0.0, 30e6)};
+    }
+    double lo = _johnsonAvailable ? 500e3 : 3.8e6;
+    return {SoapySDR::Range(lo, 30e6)};
+}
+
+double Soapy2026SDR::getFrequency(int, size_t, const std::string &) const
+{ return _centerFreq; }
+
+void Soapy2026SDR::setFrequency(int dir, size_t ch, const std::string &name,
+                                 double freq, const SoapySDR::Kwargs &)
+{
+    if (dir != SOAPY_SDR_RX || ch != 0 || name != "RF") return;
+
+    if (_isDDC) {
+        freq = std::max(0.0, std::min(30e6, freq));
+        _programFrequencyDDC(freq);
+        _centerFreq = freq;
+    } else {
+        // Clamp to supported Tayloe range
+        double lo = _johnsonAvailable ? 500e3 : 3.8e6;
+        freq = std::max(lo, std::min(30e6, freq));
+
+        // Auto-switch DIRECT ↔ JOHNSON on v0.2 boards
+        if (_johnsonAvailable) {
+            bool needJohnson = (freq < 3.8e6);
+            if (needJohnson != _johnsonMode) {
+                _johnsonMode = needJohnson;
+                _setParam("MODE", _johnsonMode ? "JOHNSON" : "DIRECT");
+                SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: switched to %s mode",
+                              _johnsonMode ? "JOHNSON" : "DIRECT");
+            }
+        }
+
+        _programSi5351(freq);
+        _centerFreq = freq;
+    }
+}
+
+// ─── DDC Frequency Programming ───────────────────────────────────────────────
+
+void Soapy2026SDR::_programFrequencyDDC(double rfHz)
+{
+    uint32_t freqHz = (uint32_t)std::round(rfHz);
+
+    std::ostringstream cmd;
+    cmd << "FREQ," << freqHz;
+    _serialWrite(cmd.str());
+
+    // Read responses (e.g. "<freqHz>\r\nOK\r\n")
+    std::string ok;
+    for (int attempt = 0; attempt < 5; attempt++) {
+        std::string line = _serialReadLine(300);
+        if (line.empty()) continue;
+        ok = line;
+        if (ok.find("OK") != std::string::npos || ok.find("ERROR") != std::string::npos) break;
+    }
+
+    _pllStatus = ok;
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR [DDC]: tuned to %u Hz (status: %s)",
+                  freqHz, ok.c_str());
+}
+
+// ─── Settings / sensors ──────────────────────────────────────────────────────
+
+SoapySDR::ArgInfoList Soapy2026SDR::getSettingInfo() const
+{
+    SoapySDR::ArgInfoList infos;
+    auto make = [](const std::string &k, const std::string &desc, SoapySDR::ArgInfo::Type type) {
+        SoapySDR::ArgInfo i;
+        i.key = k; i.name = k; i.description = desc;
+        i.type = type;
+        return i;
+    };
+    infos.push_back(make("firmware_version", "Firmware version string", SoapySDR::ArgInfo::STRING));
+    infos.push_back(make("crystal_freq_hz",  "Master clock frequency (Hz)", SoapySDR::ArgInfo::FLOAT));
+    infos.push_back(make("mixer_mode",        "Current SDR mode: DDC, DIRECT, or JOHNSON", SoapySDR::ArgInfo::STRING));
+    infos.push_back(make("pga_code",          "PGA digital step attenuator code (0..15)", SoapySDR::ArgInfo::INT));
+    infos.push_back(make("ref_mux",           "RF Multiplexer (0=Antenna RX, 1=VNA)", SoapySDR::ArgInfo::INT));
+    infos.push_back(make("fpga_status",       "Active FPGA gateware image (RX/TX/DFU)", SoapySDR::ArgInfo::STRING));
+    infos.push_back(make("fpga_load",         "Load FPGA image: RX or TX", SoapySDR::ArgInfo::STRING));
+    infos.push_back(make("pll_status",        "Last tuning command status from firmware", SoapySDR::ArgInfo::STRING));
+    return infos;
+}
+
+std::string Soapy2026SDR::readSetting(const std::string &key) const
+{
+    if (key == "firmware_version") return _firmwareVersion;
+    if (key == "crystal_freq_hz")  return std::to_string(_crystalFreq);
+    if (key == "mixer_mode")       return _sdrMode;
+    if (key == "pga_code")         return std::to_string((int)_pgaCode);
+    if (key == "ref_mux")          return std::to_string(_refMux);
+    if (key == "fpga_status") {
+        if (_isDDC) {
+            Soapy2026SDR *self = const_cast<Soapy2026SDR *>(this);
+            return self->_getParam("FPGA,STATUS");
+        }
+        return "N/A";
+    }
+    if (key == "pll_status")       return _pllStatus;
+    return "";
+}
+
+void Soapy2026SDR::writeSetting(const std::string &key, const std::string &value)
+{
+    if (key == "pga_code" && _isDDC) {
+        uint8_t code = (uint8_t)std::strtoul(value.c_str(), nullptr, 10);
+        _pgaCode = code;
+        _setParam("PGA", std::to_string((int)code));
+    } else if (key == "ref_mux" && _isDDC) {
+        int mux = std::atoi(value.c_str());
+        _refMux = mux ? 1 : 0;
+        _setParam("REF", std::to_string(_refMux));
+    } else if (key == "fpga_load" && _isDDC) {
+        _setParam("FPGA,LOAD", value);
+    }
+}
+
+// ─── Serial helpers ───────────────────────────────────────────────────────────
+
+void Soapy2026SDR::_serialWrite(const std::string &line)
+{
+    _serial.flushInput();
+    _serial.writeLine(line);
+}
+
+std::string Soapy2026SDR::_serialReadLine(int timeoutMs)
+{
+    return _serial.readLine(timeoutMs);
+}
+
+std::string Soapy2026SDR::_getParam(const std::string &cmd)
+{
+    _serialWrite(cmd);
+    std::string result;
+    // Read lines until we find the value line and terminal "OK"/"ERR"
+    for (int attempt = 0; attempt < 10; attempt++) {
+        std::string line = _serialReadLine(500);
+        if (line.empty()) continue;
+        if (line == "OK") {
+            if (!result.empty()) return result;
+            return "OK";
+        }
+        if (line == "ERR" || line.find("ERROR") != std::string::npos) {
+            return line;
+        }
+        auto comma = line.find(',');
+        if (comma != std::string::npos) {
+            result = line.substr(comma + 1);
+        } else {
+            result = line;
+        }
+    }
+    return result;
+}
+
+void Soapy2026SDR::_setParam(const std::string &cmd, const std::string &val)
+{
+    _serialWrite(cmd + "," + val);
+    // Read until OK or ERR
+    for (int attempt = 0; attempt < 10; attempt++) {
+        std::string line = _serialReadLine(500);
+        if (line.empty()) continue;
+        if (line.find("OK") != std::string::npos ||
+            line.find("ERR") != std::string::npos ||
+            line.find("ERROR") != std::string::npos)
+            return;
+    }
+}
+
+// ─── Si5351a math (for Tayloe board) ──────────────────────────────────────────
+
+std::pair<int64_t,int64_t>
+Soapy2026SDR::_limitDenominator(int64_t num, int64_t den, int64_t maxDen)
+{
+    auto gcd = [](int64_t a, int64_t b) -> int64_t {
+        if (a < 0) a = -a;
+        if (b < 0) b = -b;
+        while (b) { a %= b; std::swap(a, b); } return a;
+    };
+    int64_t g = gcd(num, den);
+    if (g > 0) { num /= g; den /= g; }
+    if (den <= maxDen) return {num, den};
+
+    int64_t origNum = num, origDen = den;
+    int64_t p0=0, q0=1, p1=1, q1=0;
+    int64_t n = num, d = den;
+    while (true) {
+        int64_t a  = n / d;
+        int64_t q2 = q0 + a * q1;
+        if (q2 > maxDen) break;
+        int64_t p2 = p0 + a * p1;
+        p0 = p1; q0 = q1;
+        p1 = p2; q1 = q2;
+        int64_t newN = d; d = n - a * d; n = newN;
+    }
+    int64_t k  = (maxDen - q0) / q1;
+    int64_t pa = p0 + k * p1, qa = q0 + k * q1;
+    int64_t pb = p1,          qb = q1;
+
+    double diff_a = std::abs((double)pa * origDen - (double)origNum * qa) * qb;
+    double diff_b = std::abs((double)pb * origDen - (double)origNum * qb) * qa;
+    return (diff_b <= diff_a) ? std::make_pair(pb, qb)
+                              : std::make_pair(pa, qa);
+}
+
+Si5351Params Soapy2026SDR::_computeSi5351(double rfHz) const
+{
+    double si5351d = rfHz * (_johnsonMode ? 4.0 : 1.0);
+    int64_t si5351_hz = (int64_t)std::round(si5351d);
+
+    int nStep    = _johnsonMode ? 1 : 2;
+    int nMinBase = _johnsonMode ? 4 : 6;
+    int nMaxBase = _johnsonMode ? 127 : 126;
+
+    int nMin = std::max(nMinBase, (int)std::ceil(600000000.0 / si5351d));
+    int nMax = std::min(nMaxBase, (int)(900000000.0 / si5351d));
+    if (!_johnsonMode && nMin % 2 != 0) nMin++;
+
+    if (nMin > nMax) {
+        return {si5351_hz, nMin, 0, 0, 1, 0, 0, 1};
+    }
+
+    int     bestN = -1;
+    int64_t exactM = 0;
+    for (int n = nMin; n <= nMax; n += nStep) {
+        double mf = si5351d * n / _crystalFreq;
+        if (mf <= 14.0 || mf >= 91.0) continue;
+        int64_t mi = (int64_t)std::round(mf);
+        if (std::abs(mf - (double)mi) < 1e-4) {
+            bestN = n; exactM = mi; break;
+        }
+    }
+
+    int64_t a, b, c;
+    int     nVal;
+    if (bestN >= 0) {
+        nVal = bestN; a = exactM; b = 0; c = 1;
+    } else {
+        nVal = nMin;
+        int64_t num = si5351_hz * (int64_t)nVal;
+        int64_t den = (int64_t)std::round(_crystalFreq);
+        std::pair<int64_t,int64_t> frac = _limitDenominator(num, den, 1048575LL);
+        a = frac.first / frac.second;
+        b = frac.first - a * frac.second;
+        c = frac.second;
+    }
+
+    int64_t floorTerm = (int64_t)std::floor(128.0 * b / c);
+    int64_t p1 = 128 * a + floorTerm - 512;
+    int64_t p2 = 128 * b - c * floorTerm;
+    int64_t p3 = c;
+
+    return {si5351_hz, nVal, a, b, c, p1, p2, p3};
+}
+
+void Soapy2026SDR::_programSi5351(double rfHz)
+{
+    Si5351Params p = _computeSi5351(rfHz);
+
+    std::ostringstream cmd;
+    cmd << "FREQ,"
+        << p.si5351_hz << ","
+        << p.n << ","
+        << p.a << ","
+        << p.b << ","
+        << p.c << ","
+        << p.p1 << ","
+        << p.p2 << ","
+        << p.p3;
+
+    _serialWrite(cmd.str());
+
+    std::string ok;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        std::string line = _serialReadLine(300);
+        if (line.empty()) continue;
+        ok = line;
+        if (ok.rfind("OK", 0) == 0) break;
+    }
+
+    _pllStatus = ok;
+    if (ok.rfind("OK", 0) == 0) {
+        std::vector<std::string> parts;
+        std::istringstream ss(ok);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) parts.push_back(tok);
+
+        std::string ptype = (parts.size() >= 2) ? parts[1] : "?";
+        int64_t offset = (parts.size() >= 3) ? std::atoll(parts[2].c_str()) : 0;
+
+        SoapySDR_logf(SOAPY_SDR_INFO,
+            "2026SDR: LO=%.0f Hz  type=%s  offset=%+lld Hz  N=%d  M=%lld+%lld/%lld",
+            rfHz, ptype.c_str(), (long long)offset,
+            p.n, (long long)p.a, (long long)p.b, (long long)p.c);
+    } else {
+        SoapySDR_logf(SOAPY_SDR_WARNING,
+            "2026SDR: unexpected FREQ reply: '%s'", ok.c_str());
+    }
+}
+
+
+================================================================================
+FILE: ./Soapy2026SDR.hpp
+================================================================================
+// Soapy2026SDR.hpp — SoapySDR device class for Pico-Dev-iCE DDC SDR and WWU 2026 SDR.
+//
+// Hardware:
+//   1. Pico-Dev-iCE DDC SDR: RP2040 + iCE40UP5K FPGA (DDC NCO) + UAC1 24-bit Audio (USB CDC/Audio)
+//   2. WWU 2026 SDR: RP2040 + PCM1808 stereo ADC + Si5351a LO (USB CDC/Audio)
+//
+// Audio backend: miniaudio (single-header, cross-platform).
+// Serial backend: SerialPort.hpp (termios/Win32).
+
+#pragma once
+#include <SoapySDR/Device.hpp>
+#include <SoapySDR/Logger.hpp>
+#include <SoapySDR/Formats.hpp>
+
+#include <string>
+#include <vector>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <cstdint>
+
+#include "SerialPort.hpp"
+
+// ─── Helper structs ───────────────────────────────────────────────────────────
+
+struct Si5351Params {
+    int64_t si5351_hz;       // frequency actually sent to the chip
+    int     n;               // output divider
+    int64_t a, b, c;         // MSNA multiplier = a + b/c
+    int64_t p1, p2, p3;      // register values
+};
+
+// ─── Main driver class ────────────────────────────────────────────────────────
+
+class Soapy2026SDR : public SoapySDR::Device
+{
+public:
+    explicit Soapy2026SDR(const SoapySDR::Kwargs &args);
+    ~Soapy2026SDR() override;
+
+    /* ── Identification ─────────────────────────────────────────────────── */
+    std::string getDriverKey()   const override;
+    std::string getHardwareKey() const override;
+    SoapySDR::Kwargs getHardwareInfo() const override;
+
+    /* ── Channels ───────────────────────────────────────────────────────── */
+    size_t getNumChannels(int direction) const override;
+
+    /* ── Stream ─────────────────────────────────────────────────────────── */
+    std::vector<std::string> getStreamFormats(int dir, size_t ch) const override;
+    std::string getNativeStreamFormat(int dir, size_t ch,
+                                      double &fullScale) const override;
+    SoapySDR::Stream *setupStream(int dir,
+                                  const std::string &format,
+                                  const std::vector<size_t> &channels,
+                                  const SoapySDR::Kwargs &args) override;
+    void closeStream(SoapySDR::Stream *stream) override;
+    size_t getStreamMTU(SoapySDR::Stream *stream) const override;
+    int activateStream(SoapySDR::Stream *stream, int flags,
+                       long long timeNs, size_t numElems) override;
+    int deactivateStream(SoapySDR::Stream *stream, int flags,
+                         long long timeNs) override;
+    int readStream(SoapySDR::Stream *stream, void *const *buffs,
+                   size_t numElems, int &flags, long long &timeNs,
+                   long timeoutUs) override;
+
+    /* ── Antenna ────────────────────────────────────────────────────────── */
+    std::vector<std::string> listAntennas(int dir, size_t ch) const override;
+    void setAntenna(int dir, size_t ch, const std::string &name) override;
+    std::string getAntenna(int dir, size_t ch) const override;
+
+    /* ── Gain ───────────────────────────────────────────────────────────── */
+    std::vector<std::string> listGains(int dir, size_t ch) const override;
+    void setGain(int dir, size_t ch, const std::string &name, double value) override;
+    void setGain(int dir, size_t ch, double value) override;
+    double getGain(int dir, size_t ch, const std::string &name) const override;
+    double getGain(int dir, size_t ch) const override;
+    SoapySDR::Range getGainRange(int dir, size_t ch, const std::string &name) const override;
+    SoapySDR::Range getGainRange(int dir, size_t ch) const override;
+
+    /* ── Frequency ──────────────────────────────────────────────────────── */
+    void setFrequency(int dir, size_t ch, const std::string &name,
+                      double freq, const SoapySDR::Kwargs &args) override;
+    double getFrequency(int dir, size_t ch,
+                        const std::string &name) const override;
+    std::vector<std::string> listFrequencies(int dir, size_t ch) const override;
+    SoapySDR::RangeList getFrequencyRange(int dir, size_t ch,
+                                          const std::string &name) const override;
+
+    /* ── Sample Rate ────────────────────────────────────────────────────── */
+    void setSampleRate(int dir, size_t ch, double rate) override;
+    double getSampleRate(int dir, size_t ch) const override;
+    std::vector<double> listSampleRates(int dir, size_t ch) const override;
+    SoapySDR::RangeList getSampleRateRange(int dir, size_t ch) const override;
+
+    /* ── Settings / sensors ─────────────────────────────────────────────── */
+    SoapySDR::ArgInfoList getSettingInfo() const override;
+    std::string readSetting(const std::string &key) const override;
+    void writeSetting(const std::string &key, const std::string &value) override;
+
+    // Called from the miniaudio audio thread (must be public for C callback).
+    void _audioCallback(const void *input, unsigned int frameCount);
+
+private:
+    /* ── Serial helpers ─────────────────────────────────────────────────── */
+    SerialPort   _serial;
+    std::string  _serialPath;
+
+    void        _serialWrite(const std::string &line);
+    std::string _serialReadLine(int timeoutMs = 500);
+    std::string _getParam(const std::string &cmd);
+    void        _setParam(const std::string &cmd, const std::string &val);
+
+    /* ── Hardware configuration ─────────────────────────────────────────── */
+    bool        _isDDC;             // true = Pico-Dev-iCE FPGA DDC; false = Si5351 Tayloe
+    bool        _johnsonMode;       // true = chip outputs 4× RF (Tayloe mode)
+    bool        _johnsonAvailable;  // true if v0.2 firmware (MODE,JOHNSON capable)
+    double      _crystalFreq;       // Master clock / crystal freq in Hz
+    double      _centerFreq;        // Current tuned center frequency in Hz
+    std::string _firmwareVersion;   // Firmware version string
+    std::string _sdrMode;           // DDC, DIRECT, or JOHNSON
+    std::string _pllStatus;         // Return status of tuning command
+    uint8_t     _pgaCode;           // PGA attenuator code (0..15)
+    int         _refMux;            // REF Multiplexer (0 = RX Antenna, 1 = VNA)
+
+    /* ── DDC / Si5351a Tuning ────────────────────────────────────────────── */
+    void         _programFrequencyDDC(double rfHz);
+    Si5351Params _computeSi5351(double rfHz) const;
+    void         _programSi5351(double rfHz);
+    static std::pair<int64_t,int64_t> _limitDenominator(
+        int64_t num, int64_t den, int64_t maxDen);
+
+    /* ── miniaudio capture ──────────────────────────────────────────────── */
+    void       *_audio;          // AudioImpl*; cast in Streaming.cpp
+    double      _sampleRate;
+    std::string _audioDeviceName; // e.g. "DDC SDR 2026", "WWU SDR"
+    std::string _streamFormat;
+
+    /* ── Ring buffer (audio thread → readStream) ────────────────────────── */
+    static constexpr size_t RING_FRAMES = 131072; // ~2.7 s at 48 kHz
+    std::vector<float>  _ring;       // interleaved float32 [I,Q,I,Q,...]
+    size_t              _ringHead;
+    size_t              _ringTail;
+    size_t              _ringCount;
+    bool                _ringOverflow;
+    std::mutex              _ringMutex;
+    std::condition_variable _ringCond;
+
+    void _setupAudio();
+    void _teardownAudio();
+};
+
+
+================================================================================
+FILE: ./Streaming.cpp
+================================================================================
+// Streaming.cpp — miniaudio I/Q capture + SoapySDR stream API for Pico-Dev-iCE and WWU 2026 SDR.
+//
+// miniaudio is the audio backend (single-header, cross-platform).
+// #define MINIAUDIO_IMPLEMENTATION must appear in exactly ONE translation unit.
+//
+// Data flow:
+//   FPGA/PCM1808 (stereo 24-bit S24_3LE) → USB Audio → miniaudio callback
+//   → ring buffer [I,Q interleaved float32]
+//   → readStream() copies into caller's CF32/CS16 buffer.
+
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
+#include "AudioImpl.hpp"
+#include "Soapy2026SDR.hpp"
+
+#include <SoapySDR/Logger.hpp>
+#include <SoapySDR/Formats.hpp>
+#include <chrono>
+#include <cstring>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+// ─── miniaudio data callback (called on audio thread) ────────────────────────
+
+static void maDataCallback(ma_device *dev, void *output,
+                            const void *input, ma_uint32 frameCount)
+{
+    (void)output;
+    if (!input || !dev->pUserData) return;
+    auto *self = static_cast<Soapy2026SDR *>(dev->pUserData);
+    self->_audioCallback(input, frameCount);
+}
+
+// Public: called from maDataCallback on the audio thread
+void Soapy2026SDR::_audioCallback(const void *input, unsigned int frameCount)
+{
+    // input is interleaved S24_3LE (3 bytes per sample, little-endian)
+    // Channel 0 = I (left), Channel 1 = Q (right)
+    // Each frame = 6 bytes: [I_b0 I_b1 I_b2 Q_b0 Q_b1 Q_b2]
+    const uint8_t *src = static_cast<const uint8_t *>(input);
+
+    std::unique_lock<std::mutex> lock(_ringMutex);
+
+    for (unsigned int i = 0; i < frameCount; i++) {
+        if (_ringCount >= RING_FRAMES) {
+            // Overflow: drop oldest frame
+            _ringHead = (_ringHead + 2) % _ring.size();
+            _ringCount--;
+            _ringOverflow = true;
+        }
+        // Unpack two S24_3LE samples and sign-extend
+        const uint8_t *p = src + i * 6;
+        int32_t rawI = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+        if (rawI & 0x800000) rawI |= 0xFF000000;  // sign-extend bit 23
+        int32_t rawQ = (int32_t)((uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16));
+        if (rawQ & 0x800000) rawQ |= 0xFF000000;
+
+        // Normalize 24-bit ALSA S24_3LE sample to [-1.0, +1.0] by 8388608.0f (2^23)
+        float I = static_cast<float>(rawI) / 8388608.0f;
+        float Q = static_cast<float>(rawQ) / 8388608.0f;
+        _ring[_ringTail]     = I;
+        _ring[_ringTail + 1] = Q;
+        _ringTail = (_ringTail + 2) % _ring.size();
+        _ringCount++;
+    }
+
+    lock.unlock();
+    _ringCond.notify_one();
+}
+
+// ─── Audio device setup / teardown ───────────────────────────────────────────
+
+// Scan /proc/asound/cards to find the ALSA short card name for a device
+// whose description contains the given search string (case-insensitive).
+static std::string _findAlsaCardName(const std::string &needle)
+{
+    auto toLower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), ::tolower); return s;
+    };
+    std::string lcNeedle = toLower(needle);
+
+    FILE *f = fopen("/proc/asound/cards", "r");
+    if (!f) return "";
+
+    char line[256];
+    std::string shortName;
+    while (fgets(line, sizeof(line), f)) {
+        std::string l = line;
+        // Lines look like: " 3 [D2026          ]: USB-Audio - DDC SDR 2026"
+        // Short name is between '[' and ']'
+        auto lb = l.find('[');
+        auto rb = l.find(']');
+        if (lb == std::string::npos || rb == std::string::npos) continue;
+        std::string candidate = l.substr(lb + 1, rb - lb - 1);
+        while (!candidate.empty() && candidate.back() == ' ') candidate.pop_back();
+        while (!candidate.empty() && candidate.front() == ' ') candidate.erase(candidate.begin());
+        if (toLower(l).find(lcNeedle) != std::string::npos) {
+            shortName = candidate;
+            break;
+        }
+    }
+    fclose(f);
+    return shortName;
+}
+
+void Soapy2026SDR::_setupAudio()
+{
+    AudioImpl *ai = new AudioImpl();
+
+    // Direct ALSA backend bypasses PipeWire / PulseAudio resampling
+    ma_backend backends[] = { ma_backend_alsa };
+    ma_context_config ctxCfg = ma_context_config_init();
+    if (ma_context_init(backends, 1, &ctxCfg, &ai->context) != MA_SUCCESS) {
+        delete ai;
+        throw std::runtime_error("2026SDR: failed to initialize miniaudio ALSA context");
+    }
+    ai->contextOk = true;
+
+    // Search /proc/asound/cards using prioritize needles
+    std::vector<std::string> searchNeedles;
+    if (!_audioDeviceName.empty()) {
+        searchNeedles.push_back(_audioDeviceName);
+    }
+    searchNeedles.push_back("DDC SDR 2026");
+    searchNeedles.push_back("DDC SDR");
+    searchNeedles.push_back("D2026");
+    searchNeedles.push_back("WWU SDR");
+    searchNeedles.push_back("sdr");
+
+    std::string hwDeviceStr;
+    for (const auto &needle : searchNeedles) {
+        std::string cardName = _findAlsaCardName(needle);
+        if (!cardName.empty()) {
+            hwDeviceStr = "hw:CARD=" + cardName + ",DEV=0";
+            SoapySDR_logf(SOAPY_SDR_INFO,
+                "2026SDR: matched ALSA card '%s' for '%s' → device '%s'",
+                cardName.c_str(), needle.c_str(), hwDeviceStr.c_str());
+            break;
+        }
+    }
+
+    if (hwDeviceStr.empty()) {
+        SoapySDR_logf(SOAPY_SDR_WARNING,
+            "2026SDR: could not find matching ALSA card in /proc/asound/cards; using default device");
+    }
+
+    ma_device_id hwId;
+    ma_device_id *pDeviceId = nullptr;
+    if (!hwDeviceStr.empty()) {
+        MA_ZERO_OBJECT(&hwId);
+        strncpy(hwId.alsa, hwDeviceStr.c_str(), sizeof(hwId.alsa) - 1);
+        pDeviceId = &hwId;
+    }
+
+    ma_device_config devCfg = ma_device_config_init(ma_device_type_capture);
+    devCfg.capture.pDeviceID      = pDeviceId;
+    devCfg.capture.format         = ma_format_s24;   // S24_3LE
+    devCfg.capture.channels       = 2;               // stereo: L=I, R=Q
+    devCfg.sampleRate             = (ma_uint32)_sampleRate;
+    devCfg.dataCallback           = maDataCallback;
+    devCfg.pUserData              = this;
+    devCfg.alsa.noAutoResample    = MA_TRUE;
+
+    if (ma_device_init(&ai->context, &devCfg, &ai->device) != MA_SUCCESS) {
+        ma_context_uninit(&ai->context);
+        delete ai;
+        throw std::runtime_error("2026SDR: failed to open audio capture device '"
+                                 + hwDeviceStr + "'");
+    }
+    ai->deviceOk = true;
+
+    _audio = static_cast<void *>(ai);
+
+    SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: audio capture initialized at %.0f Hz on %s",
+                  _sampleRate, hwDeviceStr.empty() ? "default" : hwDeviceStr.c_str());
+}
+
+void Soapy2026SDR::_teardownAudio()
+{
+    if (!_audio) return;
+    AudioImpl *ai = static_cast<AudioImpl *>(_audio);
+
+    if (ai->deviceOk) {
+        ma_device_stop(&ai->device);
+        ma_device_uninit(&ai->device);
+    }
+    if (ai->contextOk) {
+        ma_context_uninit(&ai->context);
+    }
+    delete ai;
+    _audio = nullptr;
+}
+
+// ─── SoapySDR Stream API ─────────────────────────────────────────────────────
+
+static int STREAM_TOKEN = 0xA026;
+
+std::vector<std::string> Soapy2026SDR::getStreamFormats(int, size_t) const
+{
+    return {SOAPY_SDR_CF32, SOAPY_SDR_CS16};
+}
+
+std::string Soapy2026SDR::getNativeStreamFormat(int, size_t,
+                                                  double &fullScale) const
+{
+    fullScale = 1.0;
+    return SOAPY_SDR_CF32;
+}
+
+SoapySDR::Stream *Soapy2026SDR::setupStream(int dir,
+                                              const std::string &format,
+                                              const std::vector<size_t> &,
+                                              const SoapySDR::Kwargs &)
+{
+    if (dir != SOAPY_SDR_RX)
+        throw std::runtime_error("2026SDR: only RX streaming supported");
+    if (format != SOAPY_SDR_CF32 && format != SOAPY_SDR_CS16)
+        throw std::runtime_error("2026SDR: unsupported format " + format);
+
+    _streamFormat = format;
+
+    // Reset ring buffer
+    {
+        std::lock_guard<std::mutex> lk(_ringMutex);
+        _ringHead = _ringTail = _ringCount = 0;
+        _ringOverflow = false;
+    }
+
+    return reinterpret_cast<SoapySDR::Stream *>(&STREAM_TOKEN);
+}
+
+void Soapy2026SDR::closeStream(SoapySDR::Stream *) {}
+
+size_t Soapy2026SDR::getStreamMTU(SoapySDR::Stream *) const
+{
+    return 4096;
+}
+
+int Soapy2026SDR::activateStream(SoapySDR::Stream *, int, long long, size_t)
+{
+    AudioImpl *ai = static_cast<AudioImpl *>(_audio);
+    if (!ai || !ai->deviceOk) return SOAPY_SDR_NOT_SUPPORTED;
+    if (ma_device_start(&ai->device) != MA_SUCCESS) return SOAPY_SDR_STREAM_ERROR;
+    return 0;
+}
+
+int Soapy2026SDR::deactivateStream(SoapySDR::Stream *, int, long long)
+{
+    AudioImpl *ai = static_cast<AudioImpl *>(_audio);
+    if (ai && ai->deviceOk) ma_device_stop(&ai->device);
+    _ringCond.notify_all();
+    return 0;
+}
+
+int Soapy2026SDR::readStream(SoapySDR::Stream *stream,
+                              void *const *buffs,
+                              size_t numElems,
+                              int   &flags,
+                              long long &timeNs,
+                              long  timeoutUs)
+{
+    flags  = 0;
+    timeNs = 0;
+
+    std::unique_lock<std::mutex> lock(_ringMutex);
+
+    auto waitUntil = std::chrono::steady_clock::now()
+                   + std::chrono::microseconds(timeoutUs);
+    while (_ringCount < numElems) {
+        if (_ringCond.wait_until(lock, waitUntil) == std::cv_status::timeout) {
+            if (_ringCount == 0)
+                return SOAPY_SDR_TIMEOUT;
+            break;
+        }
+    }
+
+    if (_ringOverflow) {
+        flags |= SOAPY_SDR_OVERFLOW;
+        _ringOverflow = false;
+    }
+
+    size_t toRead = std::min(numElems, _ringCount);
+
+    if (_streamFormat == SOAPY_SDR_CS16) {
+        auto *dst = static_cast<int16_t *>(buffs[0]);
+        for (size_t i = 0; i < toRead; i++) {
+            float I = _ring[_ringHead];
+            float Q = _ring[_ringHead + 1];
+            dst[i * 2 + 0] = static_cast<int16_t>(std::max(-32768.0f, std::min(32767.0f, I * 32767.0f)));
+            dst[i * 2 + 1] = static_cast<int16_t>(std::max(-32768.0f, std::min(32767.0f, Q * 32767.0f)));
+            _ringHead = (_ringHead + 2) % _ring.size();
+            _ringCount--;
+        }
+    } else {
+        auto *dst = static_cast<float *>(buffs[0]);
+        for (size_t i = 0; i < toRead; i++) {
+            dst[i * 2 + 0] = _ring[_ringHead];          // I
+            dst[i * 2 + 1] = _ring[_ringHead + 1];      // Q
+            _ringHead = (_ringHead + 2) % _ring.size();
+            _ringCount--;
+        }
+    }
+
+    return static_cast<int>(toRead);
+}
+
+
+================================================================================
+FILE: ./test_driver.py
+================================================================================
+#!/usr/bin/env python3
+"""
+test_driver.py — End-to-end test for the Pico-Dev-iCE DDC SDR & WWU 2026 SDR SoapySDR driver.
+
+Usage:
+    python3 test_driver.py [--freq 7100000] [--rate 48000] [--gain 40.0]
+
+The board must be plugged in and the driver installed
+(SoapySDRUtil --find="driver=2026sdr" should show it).
+"""
+import sys
+import argparse
+import numpy as np
+
+try:
+    import SoapySDR
+    from SoapySDR import SOAPY_SDR_RX, SOAPY_SDR_CF32
+except ImportError as e:
+    print(f"ERROR: SoapySDR Python bindings not found ({e}).")
+    print("  On Ubuntu/Debian: sudo apt install python3-soapysdr")
+    print("  NOTE: run this script from the project root, not from build/")
+    print("        cd Software/Soapy-Dev-iCE && python3 test_driver.py")
+    sys.exit(1)
+
+def main():
+    parser = argparse.ArgumentParser(description="Test Pico-Dev-iCE / WWU 2026 SoapySDR Driver")
+    parser.add_argument("--freq", type=float, default=7_100_000,
+                        help="Receive frequency in Hz (default: 7.1 MHz)")
+    parser.add_argument("--rate", type=float, default=48000,
+                        help="Sample rate in Hz (48000 or 96000)")
+    parser.add_argument("--gain", type=float, default=40.0,
+                        help="PGA Gain in dB (-15 to 40 dB)")
+    parser.add_argument("--antenna", type=str, default="RX",
+                        help="Antenna selection (RX or VNA)")
+    args = parser.parse_args()
+
+    # ── 1. Enumerate ─────────────────────────────────────────────────────────
+    print("Searching for SDR board...")
+    devs = SoapySDR.Device.enumerate({"driver": "2026sdr"})
+    if not devs:
+        devs = SoapySDR.Device.enumerate({"driver": "devicesdr"})
+    if not devs:
+        print("ERROR: No compatible SDR board found.")
+        print("  Check that the Pico-Dev-iCE board is plugged into USB and the driver is installed.")
+        sys.exit(1)
+
+    print(f"  Found: {devs[0].get('label', 'Unknown')}")
+    if len(devs) > 1:
+        print(f"  (Using first of {len(devs)} boards found)")
+
+    # ── 2. Open device ────────────────────────────────────────────────────────
+    print("Opening device...")
+    sdr = SoapySDR.Device(devs[0])
+    print(f"  Hardware     : {sdr.getHardwareKey()}")
+    print(f"  Firmware     : {sdr.readSetting('firmware_version')}")
+    print(f"  Clock        : {sdr.readSetting('crystal_freq_hz')} Hz")
+    print(f"  Mode         : {sdr.readSetting('mixer_mode')}")
+    print(f"  Antennas     : {sdr.listAntennas(SOAPY_SDR_RX, 0)}")
+    print(f"  Gains        : {sdr.listGains(SOAPY_SDR_RX, 0)}")
+    print(f"  Sample Rates : {sdr.listSampleRates(SOAPY_SDR_RX, 0)}")
+
+    # ── 3. Configure ──────────────────────────────────────────────────────────
+    print(f"\nConfiguring: {args.rate/1e3:.0f} kHz sample rate, "
+          f"{args.freq/1e6:.4f} MHz receive frequency, "
+          f"Antenna '{args.antenna}', Gain {args.gain:.1f} dB")
+
+    sdr.setSampleRate(SOAPY_SDR_RX, 0, args.rate)
+    sdr.setFrequency(SOAPY_SDR_RX, 0, args.freq)
+    if args.antenna in sdr.listAntennas(SOAPY_SDR_RX, 0):
+        sdr.setAntenna(SOAPY_SDR_RX, 0, args.antenna)
+    if sdr.listGains(SOAPY_SDR_RX, 0):
+        sdr.setGain(SOAPY_SDR_RX, 0, args.gain)
+
+    actual_lo = sdr.getFrequency(SOAPY_SDR_RX, 0, "RF")
+    actual_sr = sdr.getSampleRate(SOAPY_SDR_RX, 0)
+    actual_ant = sdr.getAntenna(SOAPY_SDR_RX, 0)
+    actual_gain = sdr.getGain(SOAPY_SDR_RX, 0) if sdr.listGains(SOAPY_SDR_RX, 0) else 0.0
+
+    print(f"  Actual LO     : {actual_lo/1e6:.6f} MHz")
+    print(f"  Actual rate   : {actual_sr:.0f} Hz")
+    print(f"  Actual antenna: {actual_ant}")
+    print(f"  Actual gain   : {actual_gain:.1f} dB")
+    print(f"  Tuning status : {sdr.readSetting('pll_status')}")
+
+    # ── 4. Stream ─────────────────────────────────────────────────────────────
+    n_samples = int(args.rate * 0.2)  # 0.2 seconds
+    print(f"\nCapturing {n_samples} samples ({0.2:.1f} s)...")
+
+    stream = sdr.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
+    sdr.activateStream(stream)
+
+    buf = np.zeros(n_samples, dtype=np.complex64)
+    total = 0
+    CHUNK = 4096
+    while total < n_samples:
+        chunk = min(CHUNK, n_samples - total)
+        sr = sdr.readStream(stream, [buf[total:]], chunk, timeoutUs=2_000_000)
+        if sr.ret < 0:
+            print(f"ERROR: readStream returned {sr.ret}")
+            break
+        if sr.flags & SoapySDR.SOAPY_SDR_OVERFLOW:
+            print("  WARNING: overflow flag set")
+        total += sr.ret
+
+    sdr.deactivateStream(stream)
+    sdr.closeStream(stream)
+
+    # ── 5. Results ────────────────────────────────────────────────────────────
+    samples = buf[:total]
+    if len(samples) > 0:
+        power_dBFS = 10 * np.log10(np.mean(np.abs(samples)**2) + 1e-12)
+        peak_dBFS  = 20 * np.log10(np.max(np.abs(samples)) + 1e-12)
+
+        print(f"\nResults ({total} samples captured):")
+        print(f"  Mean power : {power_dBFS:.1f} dBFS")
+        print(f"  Peak level : {peak_dBFS:.1f} dBFS")
+        print(f"  I DC offset: {np.mean(samples.real):.6f}")
+        print(f"  Q DC offset: {np.mean(samples.imag):.6f}")
+
+    if total >= n_samples * 0.9:
+        print("\nPASS ✓ — driver is working correctly.")
+    else:
+        print(f"\nFAIL ✗ — only captured {total}/{n_samples} samples.")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+
+
