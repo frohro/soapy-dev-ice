@@ -501,6 +501,10 @@ int Soapy2026SDR::activateStream(SoapySDR::Stream *stream, int, long long, size_
             _txRingUnderflow = false;
         }
         _txActive.store(true, std::memory_order_release);
+        if (_isDDC) {
+            _setParam("TXMODE", _txMode);
+            _setParam("TXGAIN", std::to_string((int)_txHwGain));
+        }
         _setPtt(true);
     }
 
@@ -564,6 +568,7 @@ int Soapy2026SDR::readStream(SoapySDR::Stream *stream,
     if (!handle || handle->direction != SOAPY_SDR_RX) {
         return SOAPY_SDR_STREAM_ERROR;
     }
+    if (!buffs || !buffs[0]) return SOAPY_SDR_STREAM_ERROR;
     if (numElems == 0) return 0;
 
     std::unique_lock<std::mutex> lock(_rxRingMutex);
@@ -622,6 +627,7 @@ int Soapy2026SDR::writeStream(SoapySDR::Stream *stream,
     if (!handle || handle->direction != SOAPY_SDR_TX || !_txSupported) {
         return SOAPY_SDR_STREAM_ERROR;
     }
+    if (!buffs || !buffs[0]) return SOAPY_SDR_STREAM_ERROR;
     if (numElems == 0) return 0;
 
     const bool isCs16 = (handle->format == SOAPY_SDR_CS16);

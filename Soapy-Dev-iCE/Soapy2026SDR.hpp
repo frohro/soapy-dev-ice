@@ -139,8 +139,10 @@ private:
     std::string _sdrMode;           // DDC, DIRECT, or JOHNSON
     std::string _pllStatus;         // Return status of tuning command
     uint8_t     _pgaCode;           // PGA attenuator code (0..15)
+    uint8_t     _txHwGain;          // Hardware FPGA TXGAIN code (0..255)
     int         _refMux;            // REF Multiplexer (0 = RX Antenna, 1 = VNA)
     std::string _txAntenna;         // TX antenna label ("TX")
+    std::string _txMode;            // DUC modulator mode ("IQ", "CW", "TONE")
 
     /* ── TX CDC & digital drive configuration ───────────────────────────── */
     std::string _txFreqCmd;         // "TXFREQ" (auto-falls back to "FREQ") or "FREQ"

@@ -15,6 +15,7 @@
 #include <vector>
 #include <string>
 #include <cstdlib>
+#include <mutex>
 
 // Known USB VID:PIDs
 static const uint16_t DEVICE_VID   = 0x1209;
@@ -27,6 +28,8 @@ static const uint16_t PICO_PID2    = 0x4010; // 2026 board alternate PID
 
 static std::vector<SoapySDR::Kwargs> find2026SDR(const SoapySDR::Kwargs &args)
 {
+    static std::mutex probeMutex;
+    std::lock_guard<std::mutex> lock(probeMutex);
     std::vector<SoapySDR::Kwargs> results;
 
     // 1. Try VID:PID enumeration
@@ -72,7 +75,7 @@ static std::vector<SoapySDR::Kwargs> find2026SDR(const SoapySDR::Kwargs &args)
         char reset[] = {0x03, 0x04, 0};
         sp.flushInput();
         sp.writeLine(std::string(reset));
-        sp.flushInput();
+        while (!sp.readLine(50).empty()) {}
 
         sp.writeLine("VER");
         std::string reply;

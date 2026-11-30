@@ -25,8 +25,10 @@ Soapy2026SDR::Soapy2026SDR(const SoapySDR::Kwargs &args)
     , _txFreq(7100000.0)
     , _sdrMode("DDC")
     , _pgaCode(0)
+    , _txHwGain(255)
     , _refMux(0)
     , _txAntenna("TX")
+    , _txMode("IQ")
     , _txFreqCmd("TXFREQ")
     , _pttCmd("TX")
     , _pttAutoDisabled(false)
@@ -51,6 +53,12 @@ Soapy2026SDR::Soapy2026SDR(const SoapySDR::Kwargs &args)
         _txFreqCmd = args.at("tx_freq_cmd");
     if (args.count("ptt_cmd") && !args.at("ptt_cmd").empty())
         _pttCmd = args.at("ptt_cmd");
+    if (args.count("tx_gain") && !args.at("tx_gain").empty()) {
+        int g = std::atoi(args.at("tx_gain").c_str());
+        _txHwGain = static_cast<uint8_t>(std::max(0, std::min(255, g)));
+    }
+    if (args.count("tx_mode") && !args.at("tx_mode").empty())
+        _txMode = args.at("tx_mode");
 
     bool audioBitsExplicit = false;
     if (args.count("audio_bits")) {
@@ -129,6 +137,8 @@ Soapy2026SDR::Soapy2026SDR(const SoapySDR::Kwargs &args)
         _setParam("PGA", "0");
         _refMux = 0;  // 0 = SDR RF Antenna RX
         _setParam("REF", "0");
+        _setParam("TXMODE", _txMode);
+        _setParam("TXGAIN", std::to_string((int)_txHwGain));
     }
 
     // ── Pre-allocate RX and TX ring buffers ───────────────────────────────
@@ -237,7 +247,9 @@ std::string Soapy2026SDR::getAntenna(int dir, size_t) const
 std::vector<std::string> Soapy2026SDR::listGains(int dir, size_t) const
 {
     if (dir == SOAPY_SDR_TX) {
-        return _txSupported ? std::vector<std::string>{"TX"} : std::vector<std::string>{};
+        if (!_txSupported) return {};
+        return _isDDC ? std::vector<std::string>{"TXGAIN", "TX"}
+                      : std::vector<std::string>{"TX"};
     }
     if (_isDDC) {
         return {"PGA"};
@@ -245,10 +257,14 @@ std::vector<std::string> Soapy2026SDR::listGains(int dir, size_t) const
     return {};
 }
 
-SoapySDR::Range Soapy2026SDR::getGainRange(int dir, size_t, const std::string &) const
+SoapySDR::Range Soapy2026SDR::getGainRange(int dir, size_t, const std::string &name) const
 {
     if (dir == SOAPY_SDR_TX) {
-        return _txSupported ? SoapySDR::Range(-60.0, 0.0, 1.0) : SoapySDR::Range(0.0, 0.0);
+        if (!_txSupported) return SoapySDR::Range(0.0, 0.0);
+        if (_isDDC && (name == "TXGAIN" || name == "tx_gain")) {
+            return SoapySDR::Range(0.0, 255.0, 1.0);
+        }
+        return SoapySDR::Range(-60.0, 0.0, 1.0);
     }
     if (_isDDC) {
         return SoapySDR::Range(-15.0, 40.0, 5.0);
@@ -267,6 +283,13 @@ void Soapy2026SDR::setGain(int dir, size_t ch, const std::string &name, double v
 
     if (dir == SOAPY_SDR_TX) {
         if (!_txSupported) return;
+        if (_isDDC && (name == "TXGAIN" || name == "tx_gain")) {
+            int code = static_cast<int>(std::lround(std::max(0.0, std::min(255.0, value))));
+            _txHwGain = static_cast<uint8_t>(code);
+            _setParam("TXGAIN", std::to_string(code));
+            SoapySDR_logf(SOAPY_SDR_INFO, "2026SDR: hardware TXGAIN set to %d", code);
+            return;
+        }
         double clamped = std::max(-60.0, std::min(0.0, value));
         _txGainDb = clamped;
         float lin = (clamped <= -60.0) ? 0.0f : std::pow(10.0f, static_cast<float>(clamped) / 20.0f);
@@ -305,9 +328,15 @@ void Soapy2026SDR::setGain(int dir, size_t ch, double value)
     setGain(dir, ch, (dir == SOAPY_SDR_TX) ? "TX" : "PGA", value);
 }
 
-double Soapy2026SDR::getGain(int dir, size_t, const std::string &) const
+double Soapy2026SDR::getGain(int dir, size_t, const std::string &name) const
 {
-    if (dir == SOAPY_SDR_TX) return _txSupported ? _txGainDb : 0.0;
+    if (dir == SOAPY_SDR_TX) {
+        if (!_txSupported) return 0.0;
+        if (_isDDC && (name == "TXGAIN" || name == "tx_gain")) {
+            return static_cast<double>(_txHwGain);
+        }
+        return _txGainDb;
+    }
     if (!_isDDC) return 0.0;
     switch (_pgaCode & 0xF) {
         case 0x0: return 40.0;
@@ -483,7 +512,7 @@ void Soapy2026SDR::_setPtt(bool enable)
         val = enable ? "0" : "1"; // hardware ~T/R: 0 = TX, 1 = RX
     }
 
-    bool ok = _setParam(cmd, val, 150, 2);
+    bool ok = _setParam(cmd, val, 400, 4);
     if (!ok) {
         SoapySDR_logf(SOAPY_SDR_INFO,
                       "2026SDR: PTT command '%s,%s' not acknowledged by firmware; disabling automatic CDC PTT",
@@ -513,6 +542,8 @@ SoapySDR::ArgInfoList Soapy2026SDR::getSettingInfo() const
     infos.push_back(make("audio_bits",       "UAC1 sample bit depth (16 or 24)", SoapySDR::ArgInfo::INT));
     infos.push_back(make("full_duplex",      "Whether full-duplex RX/TX is active (yes/no)", SoapySDR::ArgInfo::STRING));
     infos.push_back(make("pga_code",         "PGA digital step attenuator code (0..15)", SoapySDR::ArgInfo::INT));
+    infos.push_back(make("tx_gain",          "Hardware FPGA TXGAIN scale (0..255)", SoapySDR::ArgInfo::INT));
+    infos.push_back(make("tx_mode",          "DUC modulator mode (IQ, CW, TONE)", SoapySDR::ArgInfo::STRING));
     infos.push_back(make("ref_mux",          "RF Multiplexer (0=Antenna RX, 1=VNA)", SoapySDR::ArgInfo::INT));
     infos.push_back(make("tx_freq_cmd",      "CDC command for TX tuning (TXFREQ or FREQ)", SoapySDR::ArgInfo::STRING));
     infos.push_back(make("ptt_cmd",          "CDC PTT command prefix (TX, PTT, TR, TR_INV, or NONE)", SoapySDR::ArgInfo::STRING));
@@ -531,6 +562,8 @@ std::string Soapy2026SDR::readSetting(const std::string &key) const
     if (key == "audio_bits")       return std::to_string(_audioBits);
     if (key == "full_duplex")      return _txSupported ? "yes" : "no";
     if (key == "pga_code")         return std::to_string((int)_pgaCode);
+    if (key == "tx_gain")          return std::to_string((int)_txHwGain);
+    if (key == "tx_mode")          return _txMode;
     if (key == "ref_mux")          return std::to_string(_refMux);
     if (key == "tx_freq_cmd")      return _txFreqCmd;
     if (key == "ptt_cmd")          return _pttCmd;
@@ -552,6 +585,13 @@ void Soapy2026SDR::writeSetting(const std::string &key, const std::string &value
         uint8_t code = (uint8_t)std::strtoul(value.c_str(), nullptr, 10);
         _pgaCode = code;
         _setParam("PGA", std::to_string((int)code));
+    } else if (key == "tx_gain" && _isDDC) {
+        int code = std::max(0, std::min(255, std::atoi(value.c_str())));
+        _txHwGain = static_cast<uint8_t>(code);
+        _setParam("TXGAIN", std::to_string(code));
+    } else if (key == "tx_mode" && _isDDC && !value.empty()) {
+        _txMode = value;
+        _setParam("TXMODE", _txMode);
     } else if (key == "ref_mux" && _isDDC) {
         int mux = std::atoi(value.c_str());
         _refMux = mux ? 1 : 0;

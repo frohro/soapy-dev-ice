@@ -168,6 +168,8 @@ def main():
                         help="RX PGA Gain in dB (-15 to 40 dB)")
     parser.add_argument("--tx-gain", type=float, default=-6.0,
                         help="TX digital drive gain in dB (-60 to 0 dB)")
+    parser.add_argument("--txgain", type=int, default=255,
+                        help="Hardware FPGA TXGAIN 0..255 (default: 255)")
     parser.add_argument("--tone-hz", type=float, default=1500.0,
                         help="TX baseband test tone offset in Hz (default: +1500 Hz)")
     parser.add_argument("--antenna", type=str, default="RX",
@@ -186,11 +188,12 @@ def main():
         print("ERROR: No compatible SDR board found.")
         sys.exit(1)
 
-    dev_args = dict(devs[0])
+    dev_info = dict(devs[0])
+    dev_args = devs[0]
     if args.ptt_cmd is not None:
         dev_args["ptt_cmd"] = args.ptt_cmd
 
-    print(f"  Found: {dev_args.get('label', 'Unknown')}")
+    print(f"  Found: {dev_info.get('label', 'Unknown')}")
     sdr = SoapySDR.Device(dev_args)
 
     print(f"  Hardware     : {sdr.getHardwareKey()}")
@@ -208,6 +211,8 @@ def main():
 
     if sdr.getNumChannels(SOAPY_SDR_TX) > 0:
         sdr.setFrequency(SOAPY_SDR_TX, 0, tx_freq)
+        if "TXGAIN" in sdr.listGains(SOAPY_SDR_TX, 0):
+            sdr.setGain(SOAPY_SDR_TX, 0, "TXGAIN", args.txgain)
         sdr.setGain(SOAPY_SDR_TX, 0, args.tx_gain)
 
     ok = False

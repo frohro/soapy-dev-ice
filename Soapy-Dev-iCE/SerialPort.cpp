@@ -74,6 +74,7 @@ bool SerialPort::isOpen() const { return _fd >= 0; }
 
 void SerialPort::writeLine(const std::string &line)
 {
+    if (_fd < 0) return;
     std::string buf = line + "\r\n";
     ssize_t ret = ::write(_fd, buf.c_str(), buf.size());
     (void)ret;
@@ -81,6 +82,7 @@ void SerialPort::writeLine(const std::string &line)
 
 std::string SerialPort::readLine(int timeoutMs)
 {
+    if (_fd < 0) return "";
     std::string result;
     auto deadline = [&]() -> struct timeval {
         struct timeval tv;
